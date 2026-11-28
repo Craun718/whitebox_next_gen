@@ -80,7 +80,7 @@ impl<'a> WktParser<'a> {
 
     fn parse(mut self) -> Result<WktNode> {
         self.skip_ws();
-        let node = self.parse_node()?;
+        let node = self.parse_node(0)?;
         self.skip_ws();
         while self.pos != self.input.len() {
             if self.peek_char() != Some(',') {
@@ -90,7 +90,7 @@ impl<'a> WktParser<'a> {
             }
             self.bump_char();
             self.skip_ws();
-            let trailing = self.parse_node()?;
+            let trailing = self.parse_node(0)?;
             let key = normalized(&trailing.keyword);
             if key != "vertcs" {
                 return Err(ProjectionError::UnsupportedProjection(format!(
@@ -103,7 +103,14 @@ impl<'a> WktParser<'a> {
         Ok(node)
     }
 
-    fn parse_node(&mut self) -> Result<WktNode> {
+    fn parse_node(&mut self, depth: usize) -> Result<WktNode> {
+        // Authority extraction also parses arbitrary metadata. Bound
+        // recursion before constructing a tree from a deeply nested input.
+        if depth >= 64 {
+            return Err(ProjectionError::UnsupportedProjection(
+                "WKT nesting exceeds 64 levels".to_string(),
+            ));
+        }
         let keyword = self.parse_identifier()?;
         self.skip_ws();
         let open = self.peek_char().ok_or_else(|| {
@@ -127,7 +134,7 @@ impl<'a> WktParser<'a> {
                 self.bump_char();
                 break;
             }
-            values.push(self.parse_value()?);
+            values.push(self.parse_value(depth)?);
             self.skip_ws();
             match self.peek_char() {
                 Some(',') => {
@@ -153,7 +160,7 @@ impl<'a> WktParser<'a> {
         Ok(WktNode { keyword, values })
     }
 
-    fn parse_value(&mut self) -> Result<WktValue> {
+    fn parse_value(&mut self, depth: usize) -> Result<WktValue> {
         self.skip_ws();
         let Some(ch) = self.peek_char() else {
             return Err(ProjectionError::UnsupportedProjection(
@@ -175,7 +182,7 @@ impl<'a> WktParser<'a> {
         match self.peek_char() {
             Some('[') | Some('(') => {
                 self.pos = start;
-                Ok(WktValue::Node(self.parse_node()?))
+                Ok(WktValue::Node(self.parse_node(depth + 1)?))
             }
             _ => Ok(WktValue::Text(ident)),
         }
@@ -256,6 +263,91 @@ impl<'a> WktParser<'a> {
     }
 }
 
+/// Read an explicitly declared EPSG ID, not an ID on a datum, unit or base CRS.
+pub(crate) fn embedded_crs_epsg(wkt: &str) -> Option<u32> {
+    let root = WktParser::new(wkt).parse().ok()?;
+    if root.keyword.eq_ignore_ascii_case("COMPD_CS") {
+        // Retain the WKT1 horizontal-component preference, but never search
+        // within that component or use the vertical component's identifier.
+        let horizontal = root
+            .direct_child(&["PROJCS"])
+            .or_else(|| root.direct_child(&["GEOGCS"]));
+        return horizontal
+            .and_then(direct_epsg)
+            .or_else(|| direct_epsg(&root));
+    }
+
+    const CRS_KEYWORDS: &[&str] = &[
+        "PROJCS",
+        "GEOGCS",
+        "GEOCCS",
+        "VERT_CS",
+        "VERTCS",
+        "LOCAL_CS",
+        "PROJCRS",
+        "PROJECTEDCRS",
+        "GEOGCRS",
+        "GEOGRAPHICCRS",
+        "GEODCRS",
+        "GEODETICCRS",
+        "GEOCRS",
+        "GEOCENTRICCRS",
+        "VERTCRS",
+        "VERTICALCRS",
+        "ENGCRS",
+        "ENGINEERINGCRS",
+        "PARAMETRICCRS",
+        "TIMECRS",
+        "DERIVEDPROJCRS",
+        "DERIVEDPROJECTEDCRS",
+        "COMPOUNDCRS",
+    ];
+    CRS_KEYWORDS
+        .iter()
+        .any(|keyword| root.keyword.eq_ignore_ascii_case(keyword))
+        .then(|| direct_epsg(&root))
+        .flatten()
+}
+
+fn direct_epsg(crs: &WktNode) -> Option<u32> {
+    let mut code = None;
+    for child in &crs.values {
+        let WktValue::Node(node) = child else {
+            continue;
+        };
+        if !node.keyword.eq_ignore_ascii_case("AUTHORITY")
+            && !node.keyword.eq_ignore_ascii_case("ID")
+        {
+            continue;
+        }
+        let [WktValue::Text(authority), value, ..] = node.values.as_slice() else {
+            continue;
+        };
+        if !authority.eq_ignore_ascii_case("EPSG") {
+            continue;
+        }
+        let value = match value {
+            WktValue::Text(value) if value.bytes().all(|byte| byte.is_ascii_digit()) => {
+                value.parse::<u32>().ok()
+            }
+            WktValue::Number(value)
+                if (1.0..=f64::from(u32::MAX)).contains(value) && value.fract() == 0.0 =>
+            {
+                Some(*value as u32)
+            }
+            _ => None,
+        }
+        .filter(|&value| value != 0)?;
+        if code
+            .replace(value)
+            .is_some_and(|previous| previous != value)
+        {
+            return None;
+        }
+    }
+    code
+}
+
 pub(crate) fn parse_crs_from_wkt(wkt: &str) -> Result<Crs> {
     let root = WktParser::new(wkt).parse()?;
     build_crs_from_node(&root)
@@ -263,6 +355,15 @@ pub(crate) fn parse_crs_from_wkt(wkt: &str) -> Result<Crs> {
 
 pub(crate) fn parse_compound_crs_from_wkt(wkt: &str) -> Result<CompoundCrs> {
     let root = WktParser::new(wkt).parse()?;
+    // A compound CRS cannot be loaded from the EPSG code of just one
+    // component. Only the compound node's own ID can resolve the whole CRS.
+    if root.keyword.eq_ignore_ascii_case("COMPD_CS")
+        || root.keyword.eq_ignore_ascii_case("COMPOUNDCRS")
+    {
+        if let Some(code) = direct_epsg(&root) {
+            return CompoundCrs::from_epsg(code);
+        }
+    }
     build_compound_crs_from_node(&root)
 }
 
@@ -372,11 +473,114 @@ fn build_geographic_crs(root: &WktNode) -> Result<Crs> {
         .unwrap_or(root)
     };
     let geodetic = parse_geodetic_context(geodetic_root)?;
+    let datum = if matches_esri_cgcs2000(root) {
+        Datum::CGCS2000
+    } else {
+        geodetic.datum
+    };
     Crs::new(
         name,
-        geodetic.datum,
+        datum,
         ProjectionParams::new(ProjectionKind::Geographic).with_ellipsoid(geodetic.ellipsoid),
     )
+}
+
+// The legacy Esri names alone are not sufficient to identify EPSG:4490:
+// GRS80 has the same shape, and other CRS variants can use the same datum.
+fn matches_esri_cgcs2000(root: &WktNode) -> bool {
+    let has_name = |node: &WktNode, name| {
+        node.first_text()
+            .is_some_and(|value| normalized(value) == name)
+    };
+    if !has_name(root, "gcscgcs2000")
+        || root
+            .direct_child(&[
+                "DYNAMIC",
+                "ENSEMBLE",
+                "DERIVINGCONVERSION",
+                "BASEGEOGCRS",
+                "BASEGEODCRS",
+                "ID",
+                "AUTHORITY",
+            ])
+            .is_some()
+    {
+        return false;
+    }
+    let Some(datum) = one_child(root, &["DATUM", "GEODETICDATUM"]) else {
+        return false;
+    };
+    let Some(ellipsoid) = one_child(datum, &["ELLIPSOID"]) else {
+        return false;
+    };
+    let Some(prime) = one_child(root, &["PRIMEM", "PRIMEMERIDIAN"]) else {
+        return false;
+    };
+    let Some(cs) = one_child(root, &["CS"]) else {
+        return false;
+    };
+
+    let close = |value: Option<f64>, expected: f64| {
+        value.is_some_and(|value| (value - expected).abs() <= expected.abs() * 1.0e-12)
+    };
+    fn one_child<'a>(node: &'a WktNode, tags: &'a [&'a str]) -> Option<&'a WktNode> {
+        let mut nodes = node.children(tags);
+        let node = nodes.next()?;
+        nodes.next().is_none().then_some(node)
+    }
+    let ids_match = |node: &WktNode, codes: &[u32]| {
+        node.direct_child(&["ID", "AUTHORITY"]).is_none()
+            || direct_epsg(node).is_some_and(|code| codes.contains(&code))
+    };
+    let degrees = |node: &WktNode| {
+        one_child(node, &["ANGLEUNIT", "UNIT"]).is_some_and(|unit| {
+            (has_name(unit, "degree") || has_name(unit, "degrees"))
+                && close(nth_number(unit, 0), std::f64::consts::PI / 180.0)
+                && ids_match(unit, &[9102, 9122])
+        })
+    };
+    let metres = |node: &WktNode| {
+        one_child(node, &["LENGTHUNIT"]).is_some_and(|unit| {
+            (has_name(unit, "metre") || has_name(unit, "meter"))
+                && nth_number(unit, 0) == Some(1.0)
+                && ids_match(unit, &[9001])
+        })
+    };
+    if !has_name(datum, "dcgcs2000")
+        || datum.direct_child(&["TOWGS84"]).is_some()
+        || !ids_match(datum, &[1043])
+        || !has_name(ellipsoid, "cgcs2000")
+        || direct_epsg(ellipsoid) != Some(1024)
+        || !close(nth_number(ellipsoid, 0), 6_378_137.0)
+        || !close(nth_number(ellipsoid, 1), 298.257_222_101)
+        || !metres(ellipsoid)
+        || !has_name(prime, "greenwich")
+        || nth_number(prime, 0) != Some(0.0)
+        || !degrees(prime)
+        || !ids_match(prime, &[8901])
+        || !has_name(cs, "ellipsoidal")
+        || nth_number(cs, 0) != Some(2.0)
+        || (root.direct_child(&["ANGLEUNIT", "UNIT"]).is_some() && !degrees(root))
+    {
+        return false;
+    }
+    let mut axes = root.children(&["AXIS"]);
+    for (direction, order) in [("north", 1.0), ("east", 2.0)] {
+        let Some(axis) = axes.next() else {
+            return false;
+        };
+        if !matches!(axis.values.as_slice(), [WktValue::Text(_), WktValue::Text(value), ..]
+            if value.eq_ignore_ascii_case(direction))
+            || axis
+                .direct_child(&["ORDER"])
+                .and_then(|node| nth_number(node, 0))
+                != Some(order)
+            || !degrees(axis)
+        {
+            return false;
+        }
+    }
+    axes.next().is_none()
 }
 
 fn build_geocentric_crs(root: &WktNode) -> Result<Crs> {

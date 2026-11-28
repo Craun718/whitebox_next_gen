@@ -526,21 +526,25 @@ pub fn from_epsg(code: u32) -> Result<Crs> {
 
 /// Extract an EPSG code from a WKT string or SRS-style CRS reference.
 ///
-/// This is a lightweight importer that recognizes embedded EPSG authority or
-/// identifier markers such as `AUTHORITY["EPSG",4326]`, `ID["EPSG",4326]`,
-/// `EPSG:4326`, URN forms, and common HTTP CRS references. It does not parse
-/// arbitrary WKT projection parameters into a new CRS definition.
+/// Recognizes an `AUTHORITY["EPSG",4326]` or `ID["EPSG",4326]` directly on
+/// the CRS, plus bare codes, `EPSG:4326`, URNs and common HTTP references.
+/// Nested identifiers for base CRSs, datums, ellipsoids, units and other
+/// components do not identify the outer CRS.
+///
+/// For WKT1 `COMPD_CS`, an explicit ID on its horizontal `PROJCS` (or, if
+/// absent, its `GEOGCS`) is preferred over the compound's own identifier.
+/// WKT2 `COMPOUNDCRS` uses its own ID, never one from a component.
 pub fn epsg_from_wkt(wkt: &str) -> Option<u32> {
-    extract_epsg_after_marker(wkt, "AUTHORITY[\"EPSG\",")
-        .or_else(|| extract_epsg_after_marker(wkt, "ID[\"EPSG\","))
-        .or_else(|| {
-            let trimmed = wkt.trim();
-            if trimmed.contains('[') || trimmed.contains(']') || trimmed.contains('(') {
-                None
-            } else {
-                epsg_from_srs_reference(trimmed)
-            }
-        })
+    let wkt = wkt.trim();
+    if looks_like_wkt(wkt) {
+        crate::wkt::embedded_crs_epsg(wkt)
+    } else {
+        epsg_from_srs_reference(wkt)
+    }
+}
+
+fn looks_like_wkt(value: &str) -> bool {
+    value.contains(['[', ']', '('])
 }
 
 #[derive(Debug, Clone)]
@@ -1804,8 +1808,8 @@ pub fn preferred_operation_for_crs_pair_with_policy(
 /// Build a [`Crs`] from a WKT string or SRS-style CRS reference that embeds an EPSG code.
 ///
 /// Resolution order:
-/// 1. If the WKT contains an `AUTHORITY["EPSG","…"]` or `ID["EPSG",…]` tag and
-///    the code is in the built-in registry, return that CRS directly.
+/// 1. If the CRS has a direct `AUTHORITY["EPSG","…"]` or `ID["EPSG",…]` child
+///    with a code in the built-in registry, return that CRS directly.
 /// 2. Fall through to the internal WKT1/WKT2 parser for generic definitions.
 ///    This handles WKTs whose embedded EPSG code is not yet supported or that
 ///    carry no authority tag at all.
@@ -1848,8 +1852,10 @@ pub fn from_proj_string(s: &str) -> Result<Crs> {
 /// Supports common WKT1 `COMPD_CS[...]` and WKT2 `COMPOUNDCRS[...]` forms
 /// with a horizontal and vertical component.
 pub fn compound_from_wkt(wkt: &str) -> Result<CompoundCrs> {
-    if let Some(code) = epsg_from_wkt(wkt) {
-        return CompoundCrs::from_epsg(code);
+    if !looks_like_wkt(wkt) {
+        if let Some(code) = epsg_from_srs_reference(wkt) {
+            return CompoundCrs::from_epsg(code);
+        }
     }
     crate::wkt::parse_compound_crs_from_wkt(wkt)
 }
@@ -1906,108 +1912,6 @@ pub fn resolve_epsg_with_policy(code: u32, policy: EpsgResolutionPolicy) -> Resu
         Err(ProjectionError::UnsupportedProjection(format!(
             "EPSG:{code} is not supported and fallback EPSG:{fallback_code} is also unsupported"
         )))
-    }
-}
-
-fn extract_epsg_after_marker(wkt: &str, marker: &str) -> Option<u32> {
-    let upper = wkt.to_ascii_uppercase();
-
-    // For compound CRS (COMPD_CS), prioritize the horizontal CRS (PROJCS) EPSG
-    // code over the vertical CRS (VERT_CS) EPSG code.
-    if upper.contains("COMPD_CS") {
-        // Look for PROJCS component first (horizontal CRS)
-        if let Some(projcs_start) = upper.find("PROJCS[") {
-            // Find the matching closing bracket for this PROJCS
-            let mut bracket_count = 1;
-            let mut pos = projcs_start + 7; // Move past "PROJCS["
-            let upper_bytes = upper.as_bytes();
-            while pos < upper_bytes.len() && bracket_count > 0 {
-                match upper_bytes[pos] {
-                    b'[' => bracket_count += 1,
-                    b']' => bracket_count -= 1,
-                    _ => {}
-                }
-                if bracket_count > 0 {
-                    pos += 1;
-                }
-            }
-
-            // Now search backwards from the closing bracket to find the last AUTHORITY
-            let projcs_section = &upper[projcs_start..pos];
-            if let Some(auth_idx) = projcs_section.rfind(marker) {
-                let idx = projcs_start + auth_idx;
-                let tail = &upper[idx + marker.len()..];
-
-                if let Some(start) = tail.find(|c: char| c.is_ascii_digit()) {
-                    let digits: String = tail[start..]
-                        .chars()
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect();
-
-                    if !digits.is_empty() {
-                        if let Ok(code) = digits.parse::<u32>() {
-                            return Some(code);
-                        }
-                    }
-                }
-            }
-        }
-        // Fall back to GEOGCS if no PROJCS found
-        if let Some(geogcs_start) = upper.find("GEOGCS[") {
-            // Find the matching closing bracket for this GEOGCS
-            let mut bracket_count = 1;
-            let mut pos = geogcs_start + 7; // Move past "GEOGCS["
-            let upper_bytes = upper.as_bytes();
-            while pos < upper_bytes.len() && bracket_count > 0 {
-                match upper_bytes[pos] {
-                    b'[' => bracket_count += 1,
-                    b']' => bracket_count -= 1,
-                    _ => {}
-                }
-                if bracket_count > 0 {
-                    pos += 1;
-                }
-            }
-
-            let geogcs_section = &upper[geogcs_start..pos];
-            if let Some(auth_idx) = geogcs_section.rfind(marker) {
-                let idx = geogcs_start + auth_idx;
-                let tail = &upper[idx + marker.len()..];
-
-                if let Some(start) = tail.find(|c: char| c.is_ascii_digit()) {
-                    let digits: String = tail[start..]
-                        .chars()
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect();
-
-                    if !digits.is_empty() {
-                        if let Ok(code) = digits.parse::<u32>() {
-                            return Some(code);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // For non-compound CRS or if compound CRS logic didn't find a code,
-    // use rfind to find the outermost / last occurrence, which for non-compound
-    // structures (e.g. PROJCS containing GEOGCS, both with AUTHORITY tags)
-    // corresponds to the top-level CRS authority rather than an inner datum or
-    // geographic CRS authority.
-    let idx = upper.rfind(marker)?;
-    let tail = &upper[idx + marker.len()..];
-
-    let start = tail.find(|c: char| c.is_ascii_digit())?;
-    let digits: String = tail[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse::<u32>().ok()
     }
 }
 

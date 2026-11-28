@@ -4125,6 +4125,14 @@ fn wkt_import_extracts_epsg_from_wkt2_and_srs_references() {
         epsg_from_wkt("GEOGCRS[\"WGS 84\",ID[\"EPSG\",4326]]"),
         Some(4326)
     );
+    for value in [
+        "3857",
+        "  EPSG:3857 ",
+        "urn:ogc:def:crs:EPSG::3857",
+        "http://www.opengis.net/def/crs/EPSG/0/3857",
+    ] {
+        assert_eq!(epsg_from_wkt(value), Some(3857));
+    }
     assert_eq!(epsg_from_srs_reference("EPSG:3857"), Some(3857));
     assert_eq!(
         epsg_from_srs_reference("urn:ogc:def:crs:EPSG::32633"),
@@ -4134,6 +4142,115 @@ fn wkt_import_extracts_epsg_from_wkt2_and_srs_references() {
         epsg_from_srs_reference("http://www.opengis.net/def/crs/EPSG/0/4326"),
         Some(4326)
     );
+}
+
+const CGCS2000_WITHOUT_CRS_ID: &str = concat!(
+    r#"GEOGCRS["GCS_CGCS_2000",DATUM["D_CGCS_2000",ELLIPSOID["CGCS2000",6378137,298.257222101004,LENGTHUNIT["metre",1],ID["EPSG",1024]]],"#,
+    r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]],CS[ellipsoidal,2],"#,
+    r#"AXIS["latitude",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]],"#,
+    r#"AXIS["longitude",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]]]"#,
+);
+
+#[test]
+fn wkt_identification_does_not_confuse_component_ids_for_crs_ids() {
+    assert_eq!(epsg_from_wkt(CGCS2000_WITHOUT_CRS_ID), None);
+    for policy in [EpsgIdentifyPolicy::Lenient, EpsgIdentifyPolicy::Strict] {
+        let report = identify_epsg_from_wkt_report(CGCS2000_WITHOUT_CRS_ID, policy)
+            .expect("the WKT is valid and can be evaluated by the adaptive matcher");
+        assert!(!report.used_embedded_epsg);
+        assert_eq!(report.resolved_code, Some(4490));
+        assert_eq!(report.top_candidates.first().map(|candidate| candidate.code), Some(4490));
+    }
+}
+
+#[test]
+fn does_not_normalize_an_esri_cgcs2000_alias_with_conflicting_evidence() {
+    for (before, after) in [
+        ("D_CGCS_2000", "Custom datum"),
+        ("6378137,", "6378138,"),
+        ("298.257222101004", "298.3"),
+        (r#"ID["EPSG",1024]"#, r#"ID["EPSG",7019]"#),
+        (r#"PRIMEM["Greenwich",0"#, r#"PRIMEM["Greenwich",1"#),
+        ("ellipsoidal,2", "ellipsoidal,3"),
+        (r#""latitude",north"#, r#""latitude",south"#),
+        ("0.0174532925199433", "1"),
+        (r#"ID["EPSG",9122]"#, r#"ID["EPSG",9101]"#),
+        ("CS[ellipsoidal,2]", "CS[ellipsoidal,2],CS[ellipsoidal,3]"),
+    ] {
+        let wkt = CGCS2000_WITHOUT_CRS_ID.replace(before, after);
+        assert_ne!(wkt, CGCS2000_WITHOUT_CRS_ID);
+        assert_ne!(from_wkt(&wkt).unwrap().datum.name, "CGCS2000", "{wkt}");
+        for policy in [EpsgIdentifyPolicy::Lenient, EpsgIdentifyPolicy::Strict] {
+            let crs = identify_epsg_from_wkt_with_policy(&wkt, policy);
+            assert_ne!(crs, Some(4490), "{wkt}");
+        }
+    }
+}
+
+#[test]
+fn wkt_authorities_are_read_only_from_the_crs_node() {
+    let with_explicit_id = CGCS2000_WITHOUT_CRS_ID.replacen(
+        r#"GEOGCRS["GCS_CGCS_2000","#,
+        r#"GEOGCRS["GCS_CGCS_2000", ID [ "EPSG", 4490 ],"#,
+        1,
+    );
+    let report = identify_epsg_from_wkt_report(&with_explicit_id, EpsgIdentifyPolicy::Strict)
+        .expect("the direct CRS identifier is recognized");
+    assert!(report.used_embedded_epsg);
+    assert_eq!(report.resolved_code, Some(4490));
+    assert_eq!(
+        epsg_from_wkt(r#"GEOGCS("a ""quoted, [name]""", AUTHORITY ("epsg", "4326"), UNIT("degree",1,AUTHORITY("EPSG","9122")))"#),
+        Some(4326)
+    );
+    for wkt in [
+        r#"PROJCS["custom",GEOGCS["base",AUTHORITY["EPSG","4326"]],UNIT["metre",1,AUTHORITY["EPSG","9001"]]]"#,
+        r#"GEOGCRS["custom",ID["EPSG","wrong"],AXIS["axis 4490",east]]"#,
+        r#"GEOGCRS["custom EPSG:4490",ID["OTHER",4490]]"#,
+        r#"GEOGCRS["conflicting codes",ID["EPSG",4490],ID["EPSG",4326]]"#,
+        r#"ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]"#,
+    ] {
+        assert_eq!(epsg_from_wkt(wkt), None, "{wkt}");
+    }
+}
+
+#[test]
+fn compound_epsg_identification_uses_the_proper_crs_node() {
+    let wkt1 = concat!(
+        r#"COMPD_CS["BNG + ODN",PROJCS["BNG",GEOGCS["OSGB",AUTHORITY["EPSG","4277"]],"#,
+        r#"AUTHORITY["EPSG","27700"]],VERT_CS["ODN",AUTHORITY["EPSG","5701"]],"#,
+        r#"AUTHORITY["EPSG","7405"]]"#,
+    );
+    assert_eq!(epsg_from_wkt(wkt1), Some(27700));
+    assert_eq!(compound_from_wkt(wkt1).unwrap().epsg_code, Some(7405));
+    let no_horizontal_id = wkt1
+        .replace(r#",AUTHORITY["EPSG","27700"]"#, "")
+        .replace(r#",AUTHORITY["EPSG","7405"]"#, "");
+    assert_eq!(epsg_from_wkt(&no_horizontal_id), None);
+    assert_eq!(
+        epsg_from_wkt(r#"COMPD_CS["WGS84 + EGM",GEOGCS["WGS84",AUTHORITY["EPSG","4326"]],VERT_CS["EGM",AUTHORITY["EPSG","3855"]]]"#),
+        Some(4326)
+    );
+
+    let wkt2 = concat!(
+        r#"COMPOUNDCRS["WGS84 + EGM",GEOGCRS["WGS84",ID["EPSG",4326]],"#,
+        r#"VERTCRS["EGM",ID["EPSG",3855]],ID["EPSG",9518]]"#,
+    );
+    assert_eq!(epsg_from_wkt(wkt2), Some(9518));
+    assert_eq!(compound_from_wkt(wkt2).unwrap().epsg_code, Some(9518));
+    assert_eq!(
+        epsg_from_wkt(&wkt2.replace(r#",ID["EPSG",9518]"#, "")),
+        None
+    );
+    assert_eq!(compound_from_wkt("EPSG:9518").unwrap().epsg_code, Some(9518));
+}
+
+#[test]
+fn wkt_authority_scan_rejects_excessive_nesting() {
+    let mut wkt = String::from(r#"GEOGCRS["custom",ID["EPSG",4490],"#);
+    wkt.push_str(&"NODE[".repeat(64));
+    wkt.push('1');
+    wkt.push_str(&"]".repeat(65));
+    assert_eq!(epsg_from_wkt(&wkt), None);
 }
 
 #[test]
